@@ -10,9 +10,10 @@
  * Lifecycle: create (enabled) -> pending while the session is busy -> delivered
  * once (disabled + `lastStatus: "success"`) or failed once (disabled +
  * `lastStatus: "error"`) -> removed by disabled-job cleanup on the next session
- * start/shutdown or by an explicit remove. Disabling or removing the job before
- * delivery cancels it. An optional `dedupeKey` makes creation idempotent for the
- * session while the matching job is enabled.
+ * start/shutdown or by an explicit remove. A failed delivery created with
+ * `deleteAfterDelivery` survives that automatic cleanup. Disabling or removing
+ * the job before delivery cancels it. An optional `dedupeKey` makes creation
+ * idempotent for the session while the matching job is enabled.
  */
 
 import { nanoid } from "nanoid";
@@ -49,6 +50,12 @@ export interface SelfWaitOptions {
   description?: string;
   /** `"target"` (default) delivers here; `"owner"` also resolves to here. */
   deliverTo?: WaitDelivery;
+  /**
+   * Remove the job once its prompt is delivered successfully. A failed
+   * delivery keeps the job, disabled with `lastStatus: "error"`. Default
+   * `false`: the delivered job stays disabled for later cleanup.
+   */
+  deleteAfterDelivery?: boolean;
 }
 
 export type SelfWaitResult =
@@ -81,6 +88,12 @@ export function scheduleSelfWait(
       error: "'dedupeKey' must be a non-empty string when provided.",
     };
   }
+  if (options.deleteAfterDelivery !== undefined && typeof options.deleteAfterDelivery !== "boolean") {
+    return {
+      ok: false,
+      error: "'deleteAfterDelivery' must be a boolean when provided.",
+    };
+  }
 
   const deliverTo = options.deliverTo ?? "target";
   if (!DELIVERIES.includes(deliverTo)) {
@@ -109,6 +122,7 @@ export function scheduleSelfWait(
     ownerSession: host.sessionId,
     deliverTo,
     dedupeKey: options.dedupeKey,
+    deleteAfterDelivery: options.deleteAfterDelivery,
   };
 
   let stored: AddJobDedupedResult;

@@ -269,18 +269,21 @@ if (api && api.version === SCHEDULE_PROMPT_API_VERSION) {
 
 `discoverSchedulePromptApi(pi, { timeoutMs })` resolves `undefined` when no extension answers. The default timeout is 2000 ms. Call it again after `session_start` if the load order can vary.
 
+A handle with `version: 2` accepts `deleteAfterDelivery`. Check `api.version >= 2` before you set the option. A `version: 1` extension ignores the option and keeps the delivered job.
+
 Without the helper, emit `{ requestId }` on `schedule-prompt:api-request` and listen on `schedule-prompt:api` with your own timeout.
 
 ### Handle
 
 ```ts
 interface SchedulePromptApi {
-  readonly version: 1;
+  readonly version: 2;
   scheduleSelfWait(options: {
     prompt: string; // text to deliver into the session
     dedupeKey?: string; // session-scoped idempotency key
     name?: string; // defaults to job-<random>
     description?: string;
+    deleteAfterDelivery?: boolean; // remove the job after a successful delivery
   }): { ok: true; job: CronJob; created: boolean } | { ok: false; error: string };
 }
 ```
@@ -293,8 +296,9 @@ interface SchedulePromptApi {
 - Before the first `session_start` and after `session_shutdown`, a call returns `ok: false` with a retry hint. Retry after the next `session_start`.
 - `session_start` with any reason (startup, resume, reload, fork) replaces the live session resources. The same handle then targets the new session.
 - A self-wait delivers its prompt once, when the session is idle: settled, alive, and with no running pi-subagents. The job then disables with `lastStatus: "success"`, or `"error"` after a failed delivery.
+- With `deleteAfterDelivery: true`, a successful delivery removes the job from storage. A failed delivery keeps it, disabled with `lastStatus: "error"`, so you can inspect it. A removal that fails leaves the delivered job disabled and does not change the delivery result. The default, `false`, keeps the delivered job for cleanup.
 - Disable or remove the job before delivery to cancel it.
-- Disabled-job cleanup removes it on the next session start or shutdown. You can also remove the job explicitly.
+- Disabled-job cleanup removes it on the next session start or shutdown. You can also remove the job explicitly. Exception: a failed delivery created with `deleteAfterDelivery` survives automatic cleanup, so the error stays inspectable. Remove that job by id, or with an explicit cleanup.
 
 ### Wait timing
 

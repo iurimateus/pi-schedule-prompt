@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Back navigation in the interactive add flow: every `select`/`confirm` step now offers `Back`, and dismissing any step (`Esc`) retreats one step instead of abandoning the whole wizard. The step order is re-derived from the chosen job type, so switching type when going back skips or inserts the schedule and scope steps. Back on the first step (job name) still exits.
 - `jobsVisible` setting and a `/schedule-prompt hide|show|toggle` argument that collapses the widget to its single `Scheduled Prompts (N jobs)` header line without unmounting it, so the job count stays visible with the table out of the way. Distinct from `widgetVisible: false`, which removes the widget entirely. Also togglable from `/schedule-prompt → Settings → Jobs visibility`, and persisted like the other settings.
+- `deleteAfterDelivery` option for self-waits (API revision 2) and a matching `CronJob` field. A successful delivery removes the job; a failed delivery keeps it, and automatic disabled-job cleanup preserves that failed job across session start and shutdown so the error stays inspectable.
 
 ### Changed
 - `schedule_prompt` stays in the active tool set in every session. The extension does not toggle it on demand, because a change to the active tool set changes the prompt prefix and busts the provider cache

@@ -661,12 +661,6 @@ export class CronScheduler {
         details: { jobId: job.id, jobName: job.name, prompt: fresh.prompt, mode },
       });
       this.pi.sendUserMessage(fresh.prompt, { deliverAs: "followUp" });
-      this.storage.updateJob(job.id, {
-        lastRun: new Date().toISOString(),
-        lastStatus: "success",
-        runCount: fresh.runCount + 1,
-      });
-      this.emitChange({ type: "fire", job: { ...fresh, enabled: false } });
     } catch (error) {
       console.error(`Failed to deliver wait job ${job.id}:`, error);
       this.storage.updateJob(job.id, {
@@ -678,6 +672,38 @@ export class CronScheduler {
         jobId: job.id,
         error: error instanceof Error ? error.message : String(error),
       });
+      return;
+    }
+
+    // The prompt is delivered. Bookkeeping and the optional removal run after
+    // the send, so a storage failure here cannot be reported as a failed
+    // delivery. A removal failure leaves the delivered job disabled.
+    try {
+      this.storage.updateJob(job.id, {
+        lastRun: new Date().toISOString(),
+        lastStatus: "success",
+        runCount: fresh.runCount + 1,
+      });
+    } catch (error) {
+      console.error(`Failed to record wait job ${job.id} delivery:`, error);
+    }
+    this.emitChange({ type: "fire", job: { ...fresh, enabled: false } });
+
+    if (fresh.deleteAfterDelivery !== true) return;
+    let removed = false;
+    try {
+      removed = this.storage.removeJob(job.id);
+    } catch (error) {
+      console.error(`Failed to remove delivered wait job ${job.id}:`, error);
+    }
+    if (!removed) return;
+    try {
+      // Announce the removal only after the store no longer holds the job: a
+      // listener re-reads storage on this event, and a collapsed widget has
+      // no tick of its own to notice the deletion.
+      this.removeJob(job.id);
+    } catch (error) {
+      console.error(`Failed to announce removal of wait job ${job.id}:`, error);
     }
   }
 

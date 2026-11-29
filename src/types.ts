@@ -99,6 +99,12 @@ export interface CronJob {
    * instead of adding another. A delivered or disabled job no longer matches.
    */
   dedupeKey?: string;
+  /**
+   * Wait jobs only. When `true`, the job is removed from storage after its
+   * prompt is delivered successfully. A failed delivery keeps the job with
+   * `lastStatus: "error"`. Absent or `false` keeps the delivered job disabled.
+   */
+  deleteAfterDelivery?: boolean;
 }
 
 /**

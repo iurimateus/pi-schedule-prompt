@@ -122,11 +122,41 @@ describe("schedule-prompt API — discovery", () => {
 
     expect(api).toBeDefined();
     expect(api!.version).toBe(SCHEDULE_PROMPT_API_VERSION);
+    expect(api!.version).toBe(2);
     const result = api!.scheduleSelfWait({ prompt: "resume", dedupeKey: "k" });
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.job.session).toBe("session-a");
     expect(storage.addJobDeduped).toHaveBeenCalledTimes(1);
+  });
+
+  it("forwards deleteAfterDelivery to the persisted job", async () => {
+    const bus = makeBus();
+    const pi = { events: bus } as any;
+    const { host, storage } = makeHost();
+    registerSchedulePromptApi(pi, { current: () => host });
+
+    const api = await discoverSchedulePromptApi(pi);
+    const result = api!.scheduleSelfWait({ prompt: "resume", deleteAfterDelivery: true });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.job.deleteAfterDelivery).toBe(true);
+    expect(storage.addJobDeduped.mock.calls[0][0].deleteAfterDelivery).toBe(true);
+  });
+
+  it("leaves deleteAfterDelivery unset when the caller omits it", async () => {
+    const bus = makeBus();
+    const pi = { events: bus } as any;
+    const { host } = makeHost();
+    registerSchedulePromptApi(pi, { current: () => host });
+
+    const api = await discoverSchedulePromptApi(pi);
+    const result = api!.scheduleSelfWait({ prompt: "resume" });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.job.deleteAfterDelivery).toBeUndefined();
   });
 
   it("resolves undefined when no extension answers before the timeout", async () => {

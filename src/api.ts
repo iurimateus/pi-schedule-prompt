@@ -19,8 +19,14 @@ import {
   scheduleSelfWait,
 } from "./self-wait.js";
 
-/** API revision. Callers can reject a handle with an unknown version. */
-export const SCHEDULE_PROMPT_API_VERSION = 1;
+/**
+ * API revision. Callers can reject a handle with an unknown version.
+ *
+ * Revision 2 adds `deleteAfterDelivery` to `SelfWaitApiOptions`. A version-1
+ * handle ignores that option, so a caller that needs the flag must check
+ * `api.version >= 2`.
+ */
+export const SCHEDULE_PROMPT_API_VERSION = 2;
 
 /** Channel a caller uses to ask for the API handle. */
 export const SCHEDULE_PROMPT_API_REQUEST_CHANNEL = "schedule-prompt:api-request";
@@ -42,6 +48,12 @@ export interface SelfWaitApiOptions {
   name?: string;
   /** Free-form job description. */
   description?: string;
+  /**
+   * Remove the job after its prompt is delivered successfully. A failed
+   * delivery keeps the job, disabled with `lastStatus: "error"`. Default
+   * `false`. Requires a handle with `version >= 2`.
+   */
+  deleteAfterDelivery?: boolean;
 }
 
 /**

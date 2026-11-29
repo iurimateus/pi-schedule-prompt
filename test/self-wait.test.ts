@@ -159,6 +159,192 @@ describe("scheduleSelfWait — delivery", () => {
   });
 });
 
+describe("scheduleSelfWait — deleteAfterDelivery", () => {
+  it("persists the opt-in and removes the job after a successful delivery", () => {
+    const cwd = tempCwd();
+    const coordinatorDir = makeCoordinatorDir([{ sessionId: "s1", status: "settled" }]);
+    setSubagentManager({ hasRunning: () => false });
+    const storage = new CronStorage(cwd);
+    const pi = makePi();
+    const scheduler = track(
+      new CronScheduler(storage, pi, makeCtx("s1", cwd), coordinatorDir),
+    );
+
+    const result = scheduleSelfWait(
+      { storage, scheduler, sessionId: "s1" },
+      { prompt: "resume", deleteAfterDelivery: true },
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.job.deleteAfterDelivery).toBe(true);
+
+    (scheduler as any).evaluateWaitJobs();
+
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+    expect(storage.getJob(result.job.id)).toBeUndefined();
+    expect(storage.getAllJobs()).toHaveLength(0);
+    expect(
+      pi.events.emit.mock.calls.some(
+        ([channel, event]: [string, any]) => channel === "cron:change" && event.type === "fire",
+      ),
+    ).toBe(true);
+  });
+
+  it("keeps the disabled job after delivery when the flag is absent", () => {
+    const cwd = tempCwd();
+    const coordinatorDir = makeCoordinatorDir([{ sessionId: "s1", status: "settled" }]);
+    setSubagentManager({ hasRunning: () => false });
+    const storage = new CronStorage(cwd);
+    const pi = makePi();
+    const scheduler = track(
+      new CronScheduler(storage, pi, makeCtx("s1", cwd), coordinatorDir),
+    );
+
+    const result = scheduleSelfWait({ storage, scheduler, sessionId: "s1" }, { prompt: "resume" });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.job.deleteAfterDelivery).toBeUndefined();
+
+    (scheduler as any).evaluateWaitJobs();
+
+    const delivered = storage.getJob(result.job.id);
+    expect(delivered).toBeDefined();
+    expect(delivered!.enabled).toBe(false);
+    expect(delivered!.lastStatus).toBe("success");
+  });
+
+  it("keeps a failed delivery for inspection even when opted in", () => {
+    const cwd = tempCwd();
+    const coordinatorDir = makeCoordinatorDir([{ sessionId: "s1", status: "settled" }]);
+    setSubagentManager({ hasRunning: () => false });
+    const storage = new CronStorage(cwd);
+    const pi = makePi();
+    pi.sendUserMessage = vi.fn(() => {
+      throw new Error("pi is stale (simulated teardown)");
+    });
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const scheduler = track(
+      new CronScheduler(storage, pi, makeCtx("s1", cwd), coordinatorDir),
+    );
+
+    const result = scheduleSelfWait(
+      { storage, scheduler, sessionId: "s1" },
+      { prompt: "resume", deleteAfterDelivery: true },
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    try {
+      (scheduler as any).evaluateWaitJobs();
+    } finally {
+      consoleSpy.mockRestore();
+    }
+
+    const failed = storage.getJob(result.job.id);
+    expect(failed).toBeDefined();
+    expect(failed!.enabled).toBe(false);
+    expect(failed!.lastStatus).toBe("error");
+    expect(failed!.runCount).toBe(0);
+  });
+
+  it("reports a successful delivery when only the removal fails", () => {
+    const cwd = tempCwd();
+    const coordinatorDir = makeCoordinatorDir([{ sessionId: "s1", status: "settled" }]);
+    setSubagentManager({ hasRunning: () => false });
+    const storage = new CronStorage(cwd);
+    const pi = makePi();
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const scheduler = track(
+      new CronScheduler(storage, pi, makeCtx("s1", cwd), coordinatorDir),
+    );
+
+    const result = scheduleSelfWait(
+      { storage, scheduler, sessionId: "s1" },
+      { prompt: "resume", deleteAfterDelivery: true },
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    vi.spyOn(storage, "removeJob").mockImplementation(() => {
+      throw new Error("disk is read-only (simulated)");
+    });
+
+    try {
+      (scheduler as any).evaluateWaitJobs();
+    } finally {
+      consoleSpy.mockRestore();
+    }
+
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+    const delivered = storage.getJob(result.job.id);
+    expect(delivered).toBeDefined();
+    expect(delivered!.enabled).toBe(false);
+    expect(delivered!.lastStatus).toBe("success");
+    expect(delivered!.runCount).toBe(1);
+    expect(
+      pi.events.emit.mock.calls.some(
+        ([channel, event]: [string, any]) => channel === "cron:change" && event.type === "error",
+      ),
+    ).toBe(false);
+  });
+});
+
+describe("scheduleSelfWait — deleteAfterDelivery removal notification", () => {
+  function setup() {
+    const cwd = tempCwd();
+    const coordinatorDir = makeCoordinatorDir([{ sessionId: "s1", status: "settled" }]);
+    setSubagentManager({ hasRunning: () => false });
+    const storage = new CronStorage(cwd);
+    const pi = makePi();
+    const scheduler = track(
+      new CronScheduler(storage, pi, makeCtx("s1", cwd), coordinatorDir),
+    );
+    const result = scheduleSelfWait(
+      { storage, scheduler, sessionId: "s1" },
+      { prompt: "resume", deleteAfterDelivery: true },
+    );
+    if (!result.ok) throw new Error(result.error);
+    return { storage, pi, scheduler, jobId: result.job.id };
+  }
+
+  it("emits the removal change after the job is gone from storage", () => {
+    const { storage, pi, scheduler, jobId } = setup();
+    const seen: Array<{ type: string; present: boolean }> = [];
+    pi.events.emit = vi.fn((_channel: string, event: any) => {
+      if (event?.type === "fire" || event?.type === "remove") {
+        seen.push({ type: event.type, present: storage.getJob(jobId) !== undefined });
+      }
+    });
+
+    (scheduler as any).evaluateWaitJobs();
+
+    expect(seen).toEqual([
+      { type: "fire", present: true },
+      { type: "remove", present: false },
+    ]);
+  });
+
+  it("keeps the delivery successful when the removal notification throws", () => {
+    const { storage, pi, scheduler, jobId } = setup();
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const emitted: string[] = [];
+    pi.events.emit = vi.fn((_channel: string, event: any) => {
+      emitted.push(event?.type);
+      if (event?.type === "remove") throw new Error("listener failed (simulated)");
+    });
+
+    try {
+      (scheduler as any).evaluateWaitJobs();
+    } finally {
+      consoleSpy.mockRestore();
+    }
+
+    expect(storage.getJob(jobId)).toBeUndefined();
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+    expect(emitted).toEqual(["fire", "remove"]);
+    expect(emitted).not.toContain("error");
+  });
+});
+
 describe("scheduleSelfWait — deduplication", () => {
   it("reuses an enabled job with the same session-scoped key", () => {
     const cwd = tempCwd();

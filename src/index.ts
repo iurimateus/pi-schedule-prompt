@@ -214,7 +214,15 @@ export default async function (pi: ExtensionAPI) {
     const mySessionId = ctx.sessionManager.getSessionId();
     const disabledJobs = storage
       .getAllJobs()
-      .filter((j) => !j.enabled && CronScheduler.isLoadedFor(j, mySessionId));
+      .filter(
+        (j) =>
+          !j.enabled &&
+          CronScheduler.isLoadedFor(j, mySessionId) &&
+          // A failed delivery that opted in to `deleteAfterDelivery` is kept
+          // for inspection. Its own delivery already stopped it, so the sweep
+          // must not erase the error it was kept to show.
+          !(j.deleteAfterDelivery === true && j.lastStatus === "error"),
+      );
 
     if (disabledJobs.length > 0) {
       console.log(`Auto-cleanup: removing ${disabledJobs.length} disabled job(s)`);
