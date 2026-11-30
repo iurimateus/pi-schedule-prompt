@@ -503,6 +503,15 @@ describe("scheduleSelfWait — cancellation and lifecycle", () => {
     expect(second.job.id).not.toBe(first.job.id);
     expect(storage.getAllJobs()).toHaveLength(2);
 
+    // The first prompt is still in preflight, so the second one must wait.
+    // Then the first prompt's run starts and settles.
+    (scheduler as any).evaluateWaitJobs();
+    expect(storage.getJob(first.job.id)!.enabled).toBe(false);
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+
+    scheduler.onBusy();
+    scheduler.onSettled();
+
     (scheduler as any).evaluateWaitJobs();
 
     expect(pi.sendUserMessage).toHaveBeenCalledTimes(2);

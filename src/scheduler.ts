@@ -22,6 +22,10 @@ export const MAX_INTERVAL_MS = 2_147_483_647;
  *  (e.g. compacting), since no agent_settled follows that. */
 const IDLE_RETRY_MS = 5_000;
 
+/** How long a wait prompt may stay in preflight without an `agent_start` before
+ *  the delivery gate opens again. Matches the idle preflight window. */
+const WAIT_DELIVERY_PREFLIGHT_MS = 5_000;
+
 /** How soon after idle-time user input its run must start to count as the
  *  user's turn. Input another extension handles starts no run, and must not
  *  make a later scheduled run count as the user's. */
@@ -100,13 +104,22 @@ export class CronScheduler {
   private flowGraceUntil = 0;
   /** Local wait targets defer self-delivery briefly after a local dialog or flow closes. */
   private waitSelfGraceUntil = 0;
+  /** When the gated prompt was sent (ms epoch; 0 = no delivery pending).
+   *  pi reports idle while a prompt is still in preflight, so neither a second
+   *  wait nor an inline idle job may send until this one's run starts and
+   *  settles. */
+  private deliveryPendingSince = 0;
+  /** The gated prompt's run started (`agent_start`). Only its settle opens the
+   *  gate; neither an unrelated settle nor the preflight timeout applies to a
+   *  started run. */
+  private deliveryStarted = false;
   /** Idle jobs that already fired in the current idle stretch. Cleared only by
    *  user input, so a job's own turn (or another job's) can't re-arm it. */
   private firedThisStretch = new Set<string>();
-  /** When an inline idle job last sent its prompt, until that run's
-   *  `agent_start` (0 = none pending). pi reports idle while a prompt is still
-   *  in preflight, so without this a second idle job due in the same tick
-   *  would send a concurrent prompt that pi rejects. */
+  /** When an inline idle job last sent its prompt (ms epoch; 0 = none yet).
+   *  pi reports idle while a prompt is still in preflight, so a concurrent
+   *  prompt would make pi reject one of the two. `onBusy` clears it, and
+   *  {@link inlinePreflightPending} bounds it in case no run ever starts. */
   private inlineFireAt = 0;
   private activeSubagents = new Set<AbortController>();
   /** Settles when each in-flight subagent run (including its session teardown) finishes. */
@@ -176,6 +189,8 @@ export class CronScheduler {
    */
   stop(): Promise<void> {
     this.stopped = true;
+    // A stopped scheduler holds nothing: release any pending delivery gate.
+    this.releaseDeliveryGate();
 
     if (this.waitPoll) {
       clearTimeout(this.waitPoll);
@@ -268,6 +283,13 @@ export class CronScheduler {
    */
   onSettled(aborted = false): void {
     this.busy = false;
+    // Only the settle of the gated prompt's own run opens the gate, and only that
+    // run's `agent_start` marks it as ours. A settle that no start preceded (an
+    // abort of a run this scheduler never saw start) says nothing about the
+    // pending prompt, which may still sit in preflight: releasing on it would send
+    // the next wait over the first one. `deliveryGateOpen` bounds the wait when no
+    // run ever starts.
+    if (this.deliveryStarted) this.releaseDeliveryGate();
     if (this.userRun || aborted) {
       this.lastUserActivity = Date.now();
       this.waitSelfGraceUntil = 0;
@@ -280,6 +302,9 @@ export class CronScheduler {
   onBusy(): void {
     this.busy = true;
     this.inlineFireAt = 0;
+    // A pending wait prompt's run is the one starting now: the gate stays closed
+    // until it settles, even if its preflight window has passed.
+    if (this.deliveryPendingSince !== 0) this.deliveryStarted = true;
     if (Date.now() <= this.userTurnPendingUntil) this.userRun = true;
     this.userTurnPendingUntil = 0;
     this.disarmIdleJobs();
@@ -416,10 +441,12 @@ export class CronScheduler {
       this.idleTimers.delete(job.id);
       // pi can be busy without an agent_start (e.g. a manual /compact) and
       // then never emits agent_settled; poll until it is idle again.
-      // An inline job's prompt from another idle job is still in preflight:
-      // wait for its run. Bounded, in case that prompt never starts a run.
-      const inlinePending = !job.model && Date.now() - this.inlineFireAt < IDLE_RETRY_MS;
-      if (!this.agentIdle() || this.ctx.hasPendingMessages?.() || inlinePending) {
+      // An earlier inline prompt or a wait delivery may still be in preflight:
+      // pi reports idle until that prompt's run starts, so firing now would race
+      // it and pi would drop one of the two prompts. Both holds are bounded.
+      const promptPending =
+        !job.model && (this.inlinePreflightPending() || !this.deliveryGateOpen());
+      if (!this.agentIdle() || this.ctx.hasPendingMessages?.() || promptPending) {
         this.setIdleTimer(job, fireAt, IDLE_RETRY_MS);
         return;
       }
@@ -557,16 +584,69 @@ export class CronScheduler {
   }
 
 
+  /** Creation order; equal (or unparseable) timestamps keep storage order.
+   *  `Array.prototype.sort` is stable, so no index tiebreaker is needed. */
+  private static byCreationOrder(a: CronJob, b: CronJob): number {
+    const aTime = Date.parse(a.createdAt);
+    const bTime = Date.parse(b.createdAt);
+    if (Number.isNaN(aTime)) return Number.isNaN(bTime) ? 0 : 1;
+    if (Number.isNaN(bTime)) return -1;
+    return aTime - bTime;
+  }
+
   private evaluateWaitJobs(): boolean {
     const mySessionId = this.ctx.sessionManager.getSessionId();
     const relevantJobs = this.storage.getAllJobs().filter(
       (job) => job.type === "wait" && job.enabled && CronScheduler.isLoadedFor(job, mySessionId),
     );
-    for (const job of relevantJobs) {
+    if (!this.receiverIdle()) return relevantJobs.length > 0;
+
+    for (const job of [...relevantJobs].sort(CronScheduler.byCreationOrder)) {
       if (this.stopped) break;
-      this.evaluateWaitJob(job, mySessionId);
+      const mode = this.waitDeliveryMode(job, mySessionId);
+      if (!mode) continue;
+      this.deliverWaitJob(job, mode);
+      // One prompt per idle receiver: the gate holds the next wait until this
+      // delivery's run settles.
+      break;
     }
     return relevantJobs.length > 0;
+  }
+
+  /** This session can take a wait prompt now: pi is idle, no run is active, no
+   *  message waits in preflight, and no earlier wait delivery or inline idle
+   *  prompt is still in preflight. */
+  private receiverIdle(): boolean {
+    return (
+      this.deliveryGateOpen() &&
+      !this.inlinePreflightPending() &&
+      !this.busy &&
+      this.agentIdle() &&
+      !(this.ctx.hasPendingMessages?.() ?? false)
+    );
+  }
+
+  /** A pending wait delivery holds the gate until its `agent_start` and then its
+   *  `agent_settled`. If no run starts at all, the gate opens after the preflight
+   *  window; a delayed start can then still overlap a later delivery, which is
+   *  the bound the runtime API allows us to observe. */
+  private deliveryGateOpen(): boolean {
+    if (this.deliveryPendingSince === 0) return true;
+    if (this.deliveryStarted) return false;
+    if (Date.now() - this.deliveryPendingSince < WAIT_DELIVERY_PREFLIGHT_MS) return false;
+    this.releaseDeliveryGate();
+    return true;
+  }
+
+  /** An inline idle job's prompt from an earlier tick may still be in
+   *  preflight; bounded by the idle retry window in case no run ever starts. */
+  private inlinePreflightPending(): boolean {
+    return Date.now() - this.inlineFireAt < IDLE_RETRY_MS;
+  }
+
+  private releaseDeliveryGate(): void {
+    this.deliveryPendingSince = 0;
+    this.deliveryStarted = false;
   }
 
   private scheduleWaitPoll(hasLocalWaitJobs: boolean): void {
@@ -586,38 +666,39 @@ export class CronScheduler {
 
 
 
-  private evaluateWaitJob(job: CronJob, mySessionId: string | undefined): void {
+  private waitDeliveryMode(
+    job: CronJob,
+    mySessionId: string | undefined,
+  ): "wait_delivery" | "wait_fallback" | null {
     const deliversToOwner = job.deliverTo === "owner";
+    const selfGrace =
+      this.paused || (this.waitSelfGraceUntil !== 0 && Date.now() < this.waitSelfGraceUntil);
 
     // Target path: the waited-on session takes the prompt itself. It wins when
     // this session is both target and owner (self-wait). Owner delivery skips
     // it - the prompt belongs in the creating chat, not here.
     if (!deliversToOwner && job.session !== undefined && job.session === mySessionId) {
       const selfWait = job.ownerSession === mySessionId;
-      if (
-        (!selfWait || (!this.paused && (this.waitSelfGraceUntil === 0 || Date.now() >= this.waitSelfGraceUntil))) &&
-        this.targetIdle(job.session, mySessionId)
-      ) {
-        this.deliverWaitJob(job, "wait_delivery");
-      }
-      return;
+      return (!selfWait || !selfGrace) && this.targetIdle(job.session, mySessionId)
+        ? "wait_delivery"
+        : null;
     }
 
     // Owner path: the requested owner delivery, or the target-delivery exit
     // fallback when the target can no longer take the prompt.
-    if (job.ownerSession === undefined || job.ownerSession !== mySessionId) return;
+    if (job.ownerSession === undefined || job.ownerSession !== mySessionId) return null;
     if (this.targetExited(job.session)) {
-      if (job.session === mySessionId && (this.paused || Date.now() < this.waitSelfGraceUntil)) return;
-      this.deliverWaitJob(job, "wait_fallback");
-      return;
+      if (job.session === mySessionId && selfGrace) return null;
+      return "wait_fallback";
     }
     if (
       deliversToOwner &&
-      (job.session !== mySessionId || (!this.paused && (this.waitSelfGraceUntil === 0 || Date.now() >= this.waitSelfGraceUntil))) &&
+      (job.session !== mySessionId || !selfGrace) &&
       this.targetIdle(job.session, mySessionId)
     ) {
-      this.deliverWaitJob(job, "wait_delivery");
+      return "wait_delivery";
     }
+    return null;
   }
 
   /**
@@ -651,6 +732,11 @@ export class CronScheduler {
     if (!fresh?.enabled) return;
     this.storage.updateJob(job.id, { enabled: false });
 
+    // Claim the receiver before the first send: pi reports idle while the prompt
+    // is still in preflight, so this must be set synchronously, not on a tick.
+    this.deliveryPendingSince = Date.now();
+    this.deliveryStarted = false;
+
     try {
       // Same empty-content marker as the inline path: no delivery options, so
       // the marker never injects the prompt a second time.
@@ -662,6 +748,8 @@ export class CronScheduler {
       });
       this.pi.sendUserMessage(fresh.prompt, { deliverAs: "followUp" });
     } catch (error) {
+      // A synchronous send failure starts no run, so it must not hold the gate.
+      this.releaseDeliveryGate();
       console.error(`Failed to deliver wait job ${job.id}:`, error);
       this.storage.updateJob(job.id, {
         lastRun: new Date().toISOString(),

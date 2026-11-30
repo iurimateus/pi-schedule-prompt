@@ -1796,4 +1796,438 @@ describe("CronScheduler — wait jobs", () => {
     expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
   });
 
+  // --- Delivery serialization -------------------------------------------------
+  // pi reports idle while a prompt is still in preflight, so two sends in one
+  // tick race inside pi and the second prompt is dropped. The scheduler gates
+  // each delivery from just before its send until that run settles.
+
+  function settledTargetDir(): string {
+    return makeCoordinatorDir([
+      { sessionId: "target-session", status: "settled", pid: process.pid },
+    ]);
+  }
+
+  it("delivers one eligible wait at a time, in creation order", () => {
+    const dir = settledTargetDir();
+    setSubagentManager({ hasRunning: () => false });
+    const pi = makePi();
+    const storage = makeStorage([
+      waitJob({ id: "wait-late", prompt: "late", createdAt: "2026-01-02T00:00:00.000Z" }),
+      waitJob({ id: "wait-early", prompt: "early", createdAt: "2026-01-01T00:00:00.000Z" }),
+    ]);
+    const scheduler = new CronScheduler(storage, pi, makeCtx("target-session"), dir);
+
+    (scheduler as any).evaluateWaitJobs();
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+    expect(pi.sendUserMessage).toHaveBeenCalledWith("early", { deliverAs: "followUp" });
+
+    // The first prompt is in preflight: followed by a second poll while pi is
+    // still idle, but the delivery gate holds the next wait.
+    (scheduler as any).evaluateWaitJobs();
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+
+    scheduler.onBusy();
+    scheduler.onSettled();
+    (scheduler as any).evaluateWaitJobs();
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(2);
+    expect(pi.sendUserMessage).toHaveBeenLastCalledWith("late", { deliverAs: "followUp" });
+  });
+
+  it("keeps storage order for waits created at the same time", () => {
+    const dir = settledTargetDir();
+    setSubagentManager({ hasRunning: () => false });
+    const pi = makePi();
+    const createdAt = "2026-01-01T00:00:00.000Z";
+    const storage = makeStorage([
+      waitJob({ id: "wait-b", prompt: "first in store", createdAt }),
+      waitJob({ id: "wait-a", prompt: "second in store", createdAt }),
+    ]);
+    const scheduler = new CronScheduler(storage, pi, makeCtx("target-session"), dir);
+
+    (scheduler as any).evaluateWaitJobs();
+
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+    expect(pi.sendUserMessage).toHaveBeenCalledWith("first in store", { deliverAs: "followUp" });
+  });
+
+  it("skips an ineligible earlier wait and delivers the first eligible one", () => {
+    const dir = makeCoordinatorDir([
+      { sessionId: "working-target", status: "working", pid: process.pid },
+      { sessionId: "target-session", status: "settled", pid: process.pid },
+    ]);
+    const pi = makePi();
+    const storage = makeStorage([
+      waitJob({
+        id: "wait-working",
+        prompt: "working prompt",
+        deliverTo: "owner",
+        session: "working-target",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      }),
+      waitJob({
+        id: "wait-settled",
+        prompt: "settled prompt",
+        deliverTo: "owner",
+        session: "target-session",
+        createdAt: "2026-01-02T00:00:00.000Z",
+      }),
+    ]);
+    const scheduler = new CronScheduler(storage, pi, makeCtx("owner-session"), dir);
+
+    (scheduler as any).evaluateWaitJobs();
+
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+    expect(pi.sendUserMessage).toHaveBeenCalledWith("settled prompt", { deliverAs: "followUp" });
+    expect(storage.getJob("wait-working").enabled).toBe(true);
+  });
+
+  it("holds an owner delivery while the local receiver has an active run", () => {
+    const dir = settledTargetDir();
+    const pi = makePi();
+    const storage = makeStorage([waitJob({ deliverTo: "owner" })]);
+    const scheduler = new CronScheduler(storage, pi, makeCtx("owner-session"), dir);
+
+    scheduler.onBusy();
+    (scheduler as any).evaluateWaitJobs();
+    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+
+    scheduler.onSettled();
+    (scheduler as any).evaluateWaitJobs();
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("holds an exit fallback while the local receiver has an active run", () => {
+    const dir = makeCoordinatorDir([
+      { sessionId: "target-session", status: "exited", pid: process.pid },
+    ]);
+    const pi = makePi();
+    const storage = makeStorage([waitJob()]);
+    const scheduler = new CronScheduler(storage, pi, makeCtx("owner-session"), dir);
+
+    scheduler.onBusy();
+    (scheduler as any).evaluateWaitJobs();
+    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+    expect(storage.getJob("wait-1").enabled).toBe(true);
+
+    scheduler.onSettled();
+    (scheduler as any).evaluateWaitJobs();
+    expect(pi.sendMessage.mock.calls[0][0].details.mode).toBe("wait_fallback");
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("holds a self-wait while the local receiver has an active run", () => {
+    const dir = makeCoordinatorDir([
+      { sessionId: "test-session", status: "settled", pid: process.pid },
+    ]);
+    setSubagentManager({ hasRunning: () => false });
+    const pi = makePi();
+    const storage = makeStorage([
+      waitJob({ session: "test-session", ownerSession: "test-session" }),
+    ]);
+    const scheduler = new CronScheduler(storage, pi, makeCtx("test-session"), dir);
+
+    scheduler.onBusy();
+    (scheduler as any).evaluateWaitJobs();
+    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+
+    scheduler.onSettled();
+    (scheduler as any).evaluateWaitJobs();
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("a user run start and settle release the gate for the next wait", () => {
+    const dir = settledTargetDir();
+    setSubagentManager({ hasRunning: () => false });
+    const pi = makePi();
+    const storage = makeStorage([
+      waitJob({ id: "wait-early", prompt: "early", createdAt: "2026-01-01T00:00:00.000Z" }),
+      waitJob({ id: "wait-late", prompt: "late", createdAt: "2026-01-02T00:00:00.000Z" }),
+    ]);
+    const scheduler = new CronScheduler(storage, pi, makeCtx("target-session"), dir);
+
+    (scheduler as any).evaluateWaitJobs();
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+
+    // A user (or any unrelated) run starts after the pending prompt: the gate
+    // must stay closed through that run, then open on its settle.
+    scheduler.onUserInput();
+    scheduler.onBusy();
+    (scheduler as any).evaluateWaitJobs();
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+
+    scheduler.onSettled();
+    (scheduler as any).evaluateWaitJobs();
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(2);
+    expect(pi.sendUserMessage).toHaveBeenLastCalledWith("late", { deliverAs: "followUp" });
+  });
+
+  it("an aborted settle releases the gate", () => {
+    const dir = settledTargetDir();
+    setSubagentManager({ hasRunning: () => false });
+    const pi = makePi();
+    const storage = makeStorage([
+      waitJob({ id: "wait-early", prompt: "early", createdAt: "2026-01-01T00:00:00.000Z" }),
+      waitJob({ id: "wait-late", prompt: "late", createdAt: "2026-01-02T00:00:00.000Z" }),
+    ]);
+    const scheduler = new CronScheduler(storage, pi, makeCtx("target-session"), dir);
+
+    (scheduler as any).evaluateWaitJobs();
+    scheduler.onBusy();
+    (scheduler as any).evaluateWaitJobs();
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+
+    scheduler.onSettled(true);
+    (scheduler as any).evaluateWaitJobs();
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a pending delivery gated through a settle that starts no run", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const dir = settledTargetDir();
+      setSubagentManager({ hasRunning: () => false });
+      const pi = makePi();
+      const storage = makeStorage([
+        waitJob({ id: "wait-early", prompt: "early", createdAt: "2026-01-01T00:00:00.000Z" }),
+        waitJob({ id: "wait-late", prompt: "late", createdAt: "2026-01-02T00:00:00.000Z" }),
+      ]);
+      const start = Date.now();
+      const scheduler = new CronScheduler(storage, pi, makeCtx("target-session"), dir);
+
+      (scheduler as any).evaluateWaitJobs();
+      expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+
+      // A settle that no agent_start preceded (an abort of a run this scheduler
+      // never saw start) says nothing about the pending prompt: it may still be
+      // in preflight, so releasing here would send a second prompt over it.
+      vi.setSystemTime(start + 1_000);
+      scheduler.onSettled(true);
+      (scheduler as any).evaluateWaitJobs();
+      expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+
+      // The preflight timeout still opens the gate: a prompt that never starts a
+      // run must not stall delivery forever.
+      vi.setSystemTime(start + 5_000);
+      (scheduler as any).evaluateWaitJobs();
+      expect(pi.sendUserMessage).toHaveBeenCalledTimes(2);
+      expect(pi.sendUserMessage).toHaveBeenLastCalledWith("late", { deliverAs: "followUp" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("releases a pending delivery after five seconds with no start", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const dir = settledTargetDir();
+      setSubagentManager({ hasRunning: () => false });
+      const pi = makePi();
+      const storage = makeStorage([
+        waitJob({ id: "wait-early", prompt: "early", createdAt: "2026-01-01T00:00:00.000Z" }),
+        waitJob({ id: "wait-late", prompt: "late", createdAt: "2026-01-02T00:00:00.000Z" }),
+      ]);
+      const start = Date.now();
+      const scheduler = new CronScheduler(storage, pi, makeCtx("target-session"), dir);
+
+      (scheduler as any).evaluateWaitJobs();
+      expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+
+      vi.setSystemTime(start + 4_999);
+      (scheduler as any).evaluateWaitJobs();
+      expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+
+      vi.setSystemTime(start + 5_000);
+      (scheduler as any).evaluateWaitJobs();
+      expect(pi.sendUserMessage).toHaveBeenCalledTimes(2);
+      expect(pi.sendUserMessage).toHaveBeenLastCalledWith("late", { deliverAs: "followUp" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not release a started run on the preflight timeout", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const dir = settledTargetDir();
+      setSubagentManager({ hasRunning: () => false });
+      const pi = makePi();
+      const storage = makeStorage([
+        waitJob({ id: "wait-early", prompt: "early", createdAt: "2026-01-01T00:00:00.000Z" }),
+        waitJob({ id: "wait-late", prompt: "late", createdAt: "2026-01-02T00:00:00.000Z" }),
+      ]);
+      const start = Date.now();
+      const scheduler = new CronScheduler(storage, pi, makeCtx("target-session"), dir);
+
+      (scheduler as any).evaluateWaitJobs();
+      scheduler.onBusy();
+
+      vi.setSystemTime(start + 60_000);
+      (scheduler as any).evaluateWaitJobs();
+      expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+
+      scheduler.onSettled();
+      (scheduler as any).evaluateWaitJobs();
+      expect(pi.sendUserMessage).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a synchronous send error keeps the job disabled and does not stall the gate", () => {
+    const dir = settledTargetDir();
+    setSubagentManager({ hasRunning: () => false });
+    const pi = makePi();
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    pi.sendUserMessage = vi.fn((prompt: string) => {
+      if (prompt === "boom") throw new Error("prompt rejected");
+    });
+    const storage = makeStorage([
+      waitJob({ id: "wait-boom", prompt: "boom", createdAt: "2026-01-01T00:00:00.000Z" }),
+      waitJob({ id: "wait-ok", prompt: "ok", createdAt: "2026-01-02T00:00:00.000Z" }),
+    ]);
+    const scheduler = new CronScheduler(storage, pi, makeCtx("target-session"), dir);
+
+    try {
+      (scheduler as any).evaluateWaitJobs();
+      expect(storage.getJob("wait-boom").enabled).toBe(false);
+      expect(storage.getJob("wait-boom").lastStatus).toBe("error");
+
+      // The failed send started no run, so the next pending wait delivers at once.
+      (scheduler as any).evaluateWaitJobs();
+      expect(pi.sendUserMessage).toHaveBeenCalledTimes(2);
+      expect(pi.sendUserMessage).toHaveBeenLastCalledWith("ok", { deliverAs: "followUp" });
+    } finally {
+      consoleSpy.mockRestore();
+    }
+  });
+
+  it("stop() releases the delivery gate", () => {
+    const dir = settledTargetDir();
+    setSubagentManager({ hasRunning: () => false });
+    const pi = makePi();
+    const storage = makeStorage([
+      waitJob({ id: "wait-early", prompt: "early", createdAt: "2026-01-01T00:00:00.000Z" }),
+      waitJob({ id: "wait-late", prompt: "late", createdAt: "2026-01-02T00:00:00.000Z" }),
+    ]);
+    const scheduler = new CronScheduler(storage, pi, makeCtx("target-session"), dir);
+
+    try {
+      (scheduler as any).evaluateWaitJobs();
+      expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+
+      void scheduler.stop();
+      scheduler.start();
+
+      (scheduler as any).evaluateWaitJobs();
+      expect(pi.sendUserMessage).toHaveBeenCalledTimes(2);
+      expect(pi.sendUserMessage).toHaveBeenLastCalledWith("late", { deliverAs: "followUp" });
+    } finally {
+      void scheduler.stop();
+    }
+  });
+
+  // --- Serialization with inline idle jobs ------------------------------------
+  // pi reports idle while a prompt is still in preflight. A wait delivery and an
+  // inline idle job that fire together would race inside pi and drop one of the
+  // two prompts, so each must wait for the other's preflight.
+
+  describe("wait delivery and inline idle job preflight", () => {
+    const MIN = 60 * 1000;
+    const IDLE_RETRY_MS = 5_000;
+
+    function idleJob(overrides: Partial<CronJob> = {}): CronJob {
+      return exampleJob({
+        id: "idle-1",
+        type: "idle",
+        schedule: "10m",
+        intervalMs: 10 * MIN,
+        ...overrides,
+      });
+    }
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("holds a wait delivery while an inline idle job's prompt is in preflight", () => {
+      setSubagentManager({ hasRunning: () => false });
+      const pi = makePi();
+      const storage = makeStorage([idleJob()]);
+      const dir = makeCoordinatorDir([
+        { sessionId: "target-session", status: "settled", pid: process.pid },
+      ]);
+      const scheduler = new CronScheduler(storage, pi, makeCtx("target-session"), dir);
+
+      try {
+        scheduler.start();
+        // The idle job fires; its prompt never leaves preflight (no agent_start).
+        vi.advanceTimersByTime(10 * MIN);
+        expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+
+        // A wait becomes deliverable while that prompt is still in preflight.
+        const wait = waitJob({ prompt: "wait prompt" });
+        storage.addJob(wait);
+        scheduler.addJob(wait);
+
+        (scheduler as any).evaluateWaitJobs();
+        expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+
+        // Held for one bounded preflight window, then delivered.
+        vi.advanceTimersByTime(IDLE_RETRY_MS - 1);
+        (scheduler as any).evaluateWaitJobs();
+        expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+
+        vi.advanceTimersByTime(1);
+        (scheduler as any).evaluateWaitJobs();
+        expect(pi.sendUserMessage).toHaveBeenCalledTimes(2);
+        expect(pi.sendUserMessage).toHaveBeenLastCalledWith("wait prompt", {
+          deliverAs: "followUp",
+        });
+      } finally {
+        void scheduler.stop();
+      }
+    });
+
+    it("holds an inline idle job while a wait delivery's prompt is in preflight", () => {
+      setSubagentManager({ hasRunning: () => false });
+      const pi = makePi();
+      const wait = waitJob({ prompt: "wait prompt" });
+      const storage = makeStorage([wait]);
+      const dir = makeCoordinatorDir([
+        { sessionId: "target-session", status: "settled", pid: process.pid },
+      ]);
+      const scheduler = new CronScheduler(storage, pi, makeCtx("target-session"), dir);
+
+      try {
+        scheduler.start();
+        // The wait prompt is delivered and never leaves preflight (no agent_start).
+        vi.advanceTimersByTime(1_000);
+        expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+        expect(pi.sendUserMessage).toHaveBeenCalledWith("wait prompt", { deliverAs: "followUp" });
+
+        // An inline idle job falls due inside that preflight window.
+        const idle = idleJob({ schedule: "3s", intervalMs: 3_000 });
+        storage.addJob(idle);
+        scheduler.addJob(idle);
+
+        vi.advanceTimersByTime(3_000);
+        expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+
+        // Bounded: once the wait preflight window passes, the idle job fires.
+        vi.advanceTimersByTime(IDLE_RETRY_MS);
+        expect(pi.sendUserMessage).toHaveBeenCalledTimes(2);
+        expect(pi.sendUserMessage).toHaveBeenLastCalledWith("do the thing", {
+          deliverAs: "followUp",
+        });
+      } finally {
+        void scheduler.stop();
+      }
+    });
+  });
+
+
 });

@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The interactive add flow now collects the prompt in a multi-line editor. `Ctrl+J` and `Shift+Enter` insert newlines, and `Enter` submits. `Shift+Enter` works only in terminals that report modified Enter keys.
 
 ### Fixed
+- Eligible wait prompts now run in creation order, one per settled agent run, instead of racing when several become eligible together.
 - Interactive schedule creation now keeps validation errors visible when re-prompting for an invalid schedule
 
 ## [0.5.1] - 2026-11-16
