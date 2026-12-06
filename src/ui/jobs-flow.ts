@@ -7,6 +7,9 @@ const BACK = "Back";
 const QUIT = "Quit";
 const ADD = "Add job";
 const CLEANUP = "Clean up disabled jobs";
+const VIEW_PROMPT = "View prompt";
+/** The editor is the only dialog that shows multi-line text; its title says the text is read-only. */
+const VIEW_PROMPT_TITLE = "Prompt (read-only)";
 
 export async function runJobsFlow(
   ctx: ExtensionCommandContext,
@@ -48,14 +51,20 @@ export async function runJobsFlow(
     if (!job) continue;
     const isForeign = foreign.includes(job);
     if (isForeign) {
-      const back = await ctx.ui.select(`${job.name} (read-only)`, [BACK]);
-      if (!back || back === BACK) continue;
+      // Another session owns the job: show its prompt, change nothing.
+      while ((await ctx.ui.select(`${job.name} (read-only)`, [VIEW_PROMPT, BACK])) === VIEW_PROMPT) {
+        await ctx.ui.editor(VIEW_PROMPT_TITLE, job.prompt);
+      }
+      continue;
     }
 
     const actions = [
       job.enabled ? "Disable job" : "Enable job",
       job.session ? "Make shared" : "Make session-only",
       ...(job.type === "wait" ? [] : ["Edit schedule"]),
+      VIEW_PROMPT,
+      "Edit prompt",
+
       "Remove job",
       BACK,
     ];
@@ -69,6 +78,18 @@ export async function runJobsFlow(
       const session = action === "Make shared" ? undefined : mySessionId;
       storage.updateJob(job.id, { session });
       scheduler.updateJob(job.id, { ...job, session });
+    } else if (action === VIEW_PROMPT) {
+      await ctx.ui.editor(VIEW_PROMPT_TITLE, job.prompt);
+    } else if (action === "Edit prompt") {
+      // The editor has no read-only mode, so an unchanged or dismissed text
+      // never reaches the confirm and the job keeps its prompt.
+      const prompt = await ctx.ui.editor("Prompt", job.prompt);
+      if (!prompt || prompt === job.prompt) continue;
+      if (await ctx.ui.confirm("Confirm prompt", `Update the prompt of "${job.name}"?`)) {
+        storage.updateJob(job.id, { prompt });
+        scheduler.updateJob(job.id, { ...job, prompt });
+      }
+
     } else if (action === "Edit schedule") {
       let schedule: string | undefined;
       let intervalMs: number | undefined;

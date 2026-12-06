@@ -24,11 +24,13 @@ function makeHarness(
   jobs = [job],
   inputs: (string | undefined)[] = [],
   nextRun: Date | null = null,
+  editors: (string | undefined)[] = [],
 ) {
   jobs = jobs.map((item) => ({ ...item }));
   const queue = [...choices];
   const confirmationQueue = [...confirmations];
   const inputQueue = [...inputs];
+  const editorQueue = [...editors];
   const select = vi.fn(async (title: string, options: string[]) => {
     const choice = queue.shift();
     if (choice !== undefined && !options.includes(choice)) throw new Error(`Unexpected choice for ${title}: ${choice}`);
@@ -36,8 +38,9 @@ function makeHarness(
   });
   const input = vi.fn(async () => inputQueue.shift());
   const confirm = vi.fn(async () => confirmationQueue.shift() ?? false);
+  const editor = vi.fn(async () => editorQueue.shift());
   const notify = vi.fn();
-  const ui = { select, input, confirm, notify };
+  const ui = { select, input, confirm, editor, notify };
   const storage = {
     getAllJobs: vi.fn(() => jobs),
     updateJob: vi.fn((id: string, update: Partial<CronJob>) => {
@@ -71,7 +74,15 @@ describe("runJobsFlow", () => {
     await runJobsFlow(h.ctx, h.storage, h.scheduler, "session-a", vi.fn());
 
     expect(h.ui.select).toHaveBeenNthCalledWith(1, "Jobs", ["Add job", entry, "Clean up disabled jobs (0)", quit]);
-    expect(h.ui.select).toHaveBeenNthCalledWith(2, "daily-report", ["Disable job", "Make shared", "Edit schedule", "Remove job", back]);
+    expect(h.ui.select).toHaveBeenNthCalledWith(2, "daily-report", [
+      "Disable job",
+      "Make shared",
+      "Edit schedule",
+      "View prompt",
+      "Edit prompt",
+      "Remove job",
+      back,
+    ]);
     expect(h.storage.updateJob).toHaveBeenCalledWith(job.id, { enabled: false });
     expect(h.scheduler.updateJob).toHaveBeenCalledWith(job.id, { ...job, enabled: false });
   });
@@ -82,6 +93,36 @@ describe("runJobsFlow", () => {
     expect(h.ui.input).toHaveBeenCalledTimes(2);
     expect(h.storage.updateJob).toHaveBeenCalledWith(job.id, { schedule: "0 30 10 * * *", intervalMs: undefined });
     expect(h.scheduler.updateJob).toHaveBeenCalledWith(job.id, { ...job, schedule: "0 30 10 * * *", intervalMs: undefined });
+  });
+
+  it("offers a read-only prompt view for foreign-session jobs", async () => {
+    const h = makeHarness([foreignEntry, "View prompt", back, quit], [true], [job, otherJob]);
+    await runJobsFlow(h.ctx, h.storage, h.scheduler, "session-a", vi.fn());
+    expect(h.ui.select).toHaveBeenNthCalledWith(2, "other-report (read-only)", ["View prompt", back]);
+    expect(h.ui.editor.mock.calls[0]).toEqual(["Prompt (read-only)", otherJob.prompt]);
+    expect(h.storage.updateJob).not.toHaveBeenCalled();
+  });
+
+  it("edits a prompt only after the user changes it and confirms", async () => {
+    const h = makeHarness([entry, "Edit prompt", quit], [true], [job], [], null, ["new prompt text"]);
+    await runJobsFlow(h.ctx, h.storage, h.scheduler, "session-a", vi.fn());
+    expect(h.ui.editor.mock.calls[0]).toEqual(["Prompt", job.prompt]);
+    expect(h.ui.confirm).toHaveBeenCalledWith("Confirm prompt", 'Update the prompt of "daily-report"?');
+    expect(h.storage.updateJob).toHaveBeenCalledWith(job.id, { prompt: "new prompt text" });
+    expect(h.scheduler.updateJob).toHaveBeenCalledWith(job.id, { ...job, prompt: "new prompt text" });
+  });
+
+  it("keeps the prompt when the editor is dismissed, unchanged, or not confirmed", async () => {
+    const dismissed = makeHarness([entry, "Edit prompt", quit], [true], [job], [], null, [undefined]);
+    await runJobsFlow(dismissed.ctx, dismissed.storage, dismissed.scheduler, "session-a", vi.fn());
+    const unchanged = makeHarness([entry, "Edit prompt", quit], [true], [job], [], null, [job.prompt]);
+    await runJobsFlow(unchanged.ctx, unchanged.storage, unchanged.scheduler, "session-a", vi.fn());
+    const rejected = makeHarness([entry, "Edit prompt", quit], [false], [job], [], null, ["better text"]);
+    await runJobsFlow(rejected.ctx, rejected.storage, rejected.scheduler, "session-a", vi.fn());
+    for (const h of [dismissed, unchanged, rejected]) {
+      expect(h.storage.updateJob).not.toHaveBeenCalled();
+      expect(h.scheduler.updateJob).not.toHaveBeenCalled();
+    }
   });
 
   it("enables a disabled job", async () => {
@@ -152,7 +193,7 @@ describe("runJobsFlow", () => {
     const h = makeHarness([foreignLabel, back, quit], [true], [job, otherJob]);
     await runJobsFlow(h.ctx, h.storage, h.scheduler, "session-a", vi.fn());
     expect(h.ui.select).toHaveBeenNthCalledWith(1, "Jobs", ["Add job", entry, foreignLabel, "Clean up disabled jobs (0)", quit]);
-    expect(h.ui.select).toHaveBeenNthCalledWith(2, "other-report (read-only)", [back]);
+    expect(h.ui.select).toHaveBeenNthCalledWith(2, "other-report (read-only)", ["View prompt", back]);
     expect(h.storage.updateJob).not.toHaveBeenCalled();
     expect(h.storage.removeJob).not.toHaveBeenCalled();
     expect(h.scheduler.updateJob).not.toHaveBeenCalled();
