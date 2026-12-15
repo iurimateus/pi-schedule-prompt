@@ -122,7 +122,7 @@ describe("schedule-prompt API — discovery", () => {
 
     expect(api).toBeDefined();
     expect(api!.version).toBe(SCHEDULE_PROMPT_API_VERSION);
-    expect(api!.version).toBe(2);
+    expect(api!.version).toBe(3);
     const result = api!.scheduleSelfWait({ prompt: "resume", dedupeKey: "k" });
     expect(result.ok).toBe(true);
     if (!result.ok) return;
@@ -143,6 +143,22 @@ describe("schedule-prompt API — discovery", () => {
     if (!result.ok) return;
     expect(result.job.deleteAfterDelivery).toBe(true);
     expect(storage.addJobDeduped.mock.calls[0][0].deleteAfterDelivery).toBe(true);
+  });
+
+  it("forwards notBefore to the persisted job", async () => {
+    const bus = makeBus();
+    const pi = { events: bus } as any;
+    const { host, storage } = makeHost();
+    registerSchedulePromptApi(pi, { current: () => host });
+
+    const iso = new Date(Date.now() + 60_000).toISOString();
+    const api = await discoverSchedulePromptApi(pi);
+    const result = api!.scheduleSelfWait({ prompt: "resume", notBefore: iso });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.job.notBefore).toBe(iso);
+    expect(storage.addJobDeduped.mock.calls[0][0].notBefore).toBe(iso);
   });
 
   it("leaves deleteAfterDelivery unset when the caller omits it", async () => {

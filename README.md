@@ -269,7 +269,7 @@ if (api && api.version === SCHEDULE_PROMPT_API_VERSION) {
 
 `discoverSchedulePromptApi(pi, { timeoutMs })` resolves `undefined` when no extension answers. The default timeout is 2000 ms. Call it again after `session_start` if the load order can vary.
 
-A handle with `version: 2` accepts `deleteAfterDelivery`. Check `api.version >= 2` before you set the option. A `version: 1` extension ignores the option and keeps the delivered job.
+A handle with `version: 3` accepts `notBefore`; check `api.version >= 3` before you set it. A `version: 2` extension ignores `notBefore` and delivers as soon as the session is idle. A handle with `version: 2` or later accepts `deleteAfterDelivery`; check `api.version >= 2` before you set it. A `version: 1` extension ignores `deleteAfterDelivery` and keeps the delivered job.
 
 Without the helper, emit `{ requestId }` on `schedule-prompt:api-request` and listen on `schedule-prompt:api` with your own timeout.
 
@@ -277,13 +277,14 @@ Without the helper, emit `{ requestId }` on `schedule-prompt:api-request` and li
 
 ```ts
 interface SchedulePromptApi {
-  readonly version: 2;
+  readonly version: 3;
   scheduleSelfWait(options: {
     prompt: string; // text to deliver into the session
     dedupeKey?: string; // session-scoped idempotency key
     name?: string; // defaults to job-<random>
     description?: string;
     deleteAfterDelivery?: boolean; // remove the job after a successful delivery
+    notBefore?: string; // earliest delivery time (ISO timestamp), requires version >= 3
   }): { ok: true; job: CronJob; created: boolean } | { ok: false; error: string };
 }
 ```
@@ -302,7 +303,7 @@ interface SchedulePromptApi {
 
 ### Wait timing
 
-Self-wait delivery into the local session waits 30 seconds after a matching dialog closes. Idle-job scheduling keeps its separate 60-second grace after a completed wizard. External wait jobs are discovered within at most 5 seconds; once a relevant wait job exists, polling runs every 1 second.
+Self-wait delivery into the local session waits 30 seconds after a matching dialog closes. Idle-job scheduling keeps its separate 60-second grace after a completed wizard. External wait jobs are discovered within at most 5 seconds; polling runs every 1 second once a relevant wait job is due.
 
 ### Guarantees
 

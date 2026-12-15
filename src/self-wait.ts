@@ -56,6 +56,11 @@ export interface SelfWaitOptions {
    * `false`: the delivered job stays disabled for later cleanup.
    */
   deleteAfterDelivery?: boolean;
+  /**
+   * Earliest delivery time (ISO timestamp). Delivery also requires the target
+   * session to be idle. When provided it must parse as a date.
+   */
+  notBefore?: string;
 }
 
 export type SelfWaitResult =
@@ -94,6 +99,17 @@ export function scheduleSelfWait(
       error: "'deleteAfterDelivery' must be a boolean when provided.",
     };
   }
+  let notBefore: string | undefined;
+  if (options.notBefore !== undefined) {
+    const parsed = typeof options.notBefore === "string" ? Date.parse(options.notBefore) : Number.NaN;
+    if (Number.isNaN(parsed)) {
+      return {
+        ok: false,
+        error: "'notBefore' must be a valid ISO timestamp when provided.",
+      };
+    }
+    notBefore = new Date(parsed).toISOString();
+  }
 
   const deliverTo = options.deliverTo ?? "target";
   if (!DELIVERIES.includes(deliverTo)) {
@@ -123,6 +139,7 @@ export function scheduleSelfWait(
     deliverTo,
     dedupeKey: options.dedupeKey,
     deleteAfterDelivery: options.deleteAfterDelivery,
+    notBefore,
   };
 
   let stored: AddJobDedupedResult;

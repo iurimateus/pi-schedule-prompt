@@ -105,6 +105,11 @@ export interface CronJob {
    * `lastStatus: "error"`. Absent or `false` keeps the delivered job disabled.
    */
   deleteAfterDelivery?: boolean;
+  /**
+   * Wait jobs only. Earliest delivery time (ISO timestamp). Delivery also
+   * requires the target session to be idle.
+   */
+  notBefore?: string;
 }
 
 /**

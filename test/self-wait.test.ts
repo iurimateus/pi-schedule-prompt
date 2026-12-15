@@ -159,6 +159,64 @@ describe("scheduleSelfWait — delivery", () => {
   });
 });
 
+describe("scheduleSelfWait — notBefore", () => {
+  function setup(notBefore: string) {
+    const cwd = tempCwd();
+    const coordinatorDir = makeCoordinatorDir([{ sessionId: "s1", status: "settled" }]);
+    setSubagentManager({ hasRunning: () => false });
+    const storage = new CronStorage(cwd);
+    const pi = makePi();
+    const scheduler = track(
+      new CronScheduler(storage, pi, makeCtx("s1", cwd), coordinatorDir),
+    );
+    const result = scheduleSelfWait(
+      { storage, scheduler, sessionId: "s1" },
+      { prompt: "resume", notBefore },
+    );
+    if (!result.ok) throw new Error(result.error);
+    return { storage, pi, scheduler, jobId: result.job.id };
+  }
+
+  it("persists notBefore on the created job", () => {
+    const notBefore = new Date(Date.now() + 60_000).toISOString();
+    const storage = new CronStorage(tempCwd());
+    const result = scheduleSelfWait(
+      { storage, scheduler: makeFakeScheduler(), sessionId: "s1" },
+      { prompt: "resume", notBefore },
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.job.notBefore).toBe(notBefore);
+    expect(storage.getJob(result.job.id)!.notBefore).toBe(notBefore);
+  });
+
+  it("does not deliver while notBefore is in the future", () => {
+    const notBefore = new Date(Date.now() + 60_000).toISOString();
+    const { storage, pi, scheduler, jobId } = setup(notBefore);
+
+    (scheduler as any).evaluateWaitJobs();
+
+    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+    const pending = storage.getJob(jobId)!;
+    expect(pending.enabled).toBe(true);
+    expect(pending.notBefore).toBe(notBefore);
+  });
+
+  it("delivers normally once notBefore is in the past", () => {
+    const notBefore = new Date(Date.now() - 60_000).toISOString();
+    const { storage, pi, scheduler, jobId } = setup(notBefore);
+
+    (scheduler as any).evaluateWaitJobs();
+
+    expect(pi.sendUserMessage).toHaveBeenCalledWith("resume", { deliverAs: "followUp" });
+    const delivered = storage.getJob(jobId)!;
+    expect(delivered.enabled).toBe(false);
+    expect(delivered.lastStatus).toBe("success");
+    expect(delivered.runCount).toBe(1);
+  });
+});
+
 describe("scheduleSelfWait — deleteAfterDelivery", () => {
   it("persists the opt-in and removes the job after a successful delivery", () => {
     const cwd = tempCwd();
@@ -540,6 +598,21 @@ describe("scheduleSelfWait — errors", () => {
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.error).toContain("'dedupeKey' must be a non-empty string");
     expect(storage.getAllJobs()).toHaveLength(0);
+  });
+
+  it("rejects invalid and empty notBefore values", () => {
+    for (const notBefore of ["", "not-a-date", "2026-02-30T25:61:00.000Z"]) {
+      const storage = new CronStorage(tempCwd());
+      const result = scheduleSelfWait(
+        { storage, scheduler: makeFakeScheduler(), sessionId: "s1" },
+        { prompt: "p", notBefore },
+      );
+      expect(result).toEqual({
+        ok: false,
+        error: "'notBefore' must be a valid ISO timestamp when provided.",
+      });
+      expect(storage.getAllJobs()).toHaveLength(0);
+    }
   });
 
   it("rejects a missing session id", () => {

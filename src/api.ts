@@ -22,11 +22,12 @@ import {
 /**
  * API revision. Callers can reject a handle with an unknown version.
  *
- * Revision 2 adds `deleteAfterDelivery` to `SelfWaitApiOptions`. A version-1
- * handle ignores that option, so a caller that needs the flag must check
- * `api.version >= 2`.
+ * Revision 2 adds `deleteAfterDelivery` to `SelfWaitApiOptions`. Revision 3
+ * adds `notBefore`. An older handle ignores the options it does not know, so
+ * check `api.version` before you set one: `>= 2` for `deleteAfterDelivery`,
+ * `>= 3` for `notBefore`.
  */
-export const SCHEDULE_PROMPT_API_VERSION = 2;
+export const SCHEDULE_PROMPT_API_VERSION = 3;
 
 /** Channel a caller uses to ask for the API handle. */
 export const SCHEDULE_PROMPT_API_REQUEST_CHANNEL = "schedule-prompt:api-request";
@@ -54,6 +55,11 @@ export interface SelfWaitApiOptions {
    * `false`. Requires a handle with `version >= 2`.
    */
   deleteAfterDelivery?: boolean;
+  /**
+   * Earliest delivery time (ISO timestamp). Delivery still requires the
+   * session to be idle. Requires a handle with `version >= 3`.
+   */
+  notBefore?: string;
 }
 
 /**

@@ -163,8 +163,7 @@ export class CronScheduler {
         this.scheduleJob(job);
       }
     }
-    const localWaits = this.storage.getAllJobs().some((job) => job.type === "wait" && job.enabled && CronScheduler.isLoadedFor(job, mySessionId));
-    this.scheduleWaitPoll(localWaits);
+    this.scheduleWaitPoll(this.hasDueLocalWaitJob());
   }
 
   /** Unbound jobs (no `session` field) load for everyone. Wait jobs also load
@@ -175,6 +174,27 @@ export class CronScheduler {
     if (job.ownerSession !== undefined && job.ownerSession === sessionId) return true;
     if (job.type === "wait" && job.deliverTo === "owner") return false;
     return !job.session || job.session === sessionId;
+  }
+
+  /** Whether a wait job's `notBefore` floor allows delivery now. An absent or
+   *  unparseable value fails open; a future timestamp defers delivery. */
+  private static waitJobDue(job: CronJob): boolean {
+    if (job.notBefore === undefined) return true;
+    const notBefore = Date.parse(job.notBefore);
+    if (Number.isNaN(notBefore)) return true;
+    return notBefore <= Date.now();
+  }
+
+  /** True when an enabled wait job loaded for this session is due now. */
+  private hasDueLocalWaitJob(): boolean {
+    const mySessionId = this.ctx.sessionManager.getSessionId();
+    return this.storage.getAllJobs().some(
+      (job) =>
+        job.type === "wait" &&
+        job.enabled &&
+        CronScheduler.isLoadedFor(job, mySessionId) &&
+        CronScheduler.waitJobDue(job),
+    );
   }
 
   /**
@@ -580,7 +600,7 @@ export class CronScheduler {
     if (this.stopped) return;
     if (this.waitPoll) clearTimeout(this.waitPoll);
     this.waitPoll = undefined;
-    this.scheduleWaitPoll(true);
+    this.scheduleWaitPoll(this.hasDueLocalWaitJob());
   }
 
 
@@ -597,7 +617,11 @@ export class CronScheduler {
   private evaluateWaitJobs(): boolean {
     const mySessionId = this.ctx.sessionManager.getSessionId();
     const relevantJobs = this.storage.getAllJobs().filter(
-      (job) => job.type === "wait" && job.enabled && CronScheduler.isLoadedFor(job, mySessionId),
+      (job) =>
+        job.type === "wait" &&
+        job.enabled &&
+        CronScheduler.isLoadedFor(job, mySessionId) &&
+        CronScheduler.waitJobDue(job),
     );
     if (!this.receiverIdle()) return relevantJobs.length > 0;
 
