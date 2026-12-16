@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Eligible wait prompts now run in creation order, one per settled agent run, instead of racing when several become eligible together.
 - Interactive schedule creation now keeps validation errors visible when re-prompting for an invalid schedule
+- In the Jobs view, a wait job now shows its `notBefore` floor (`not before Feb 13 15:30`, local time) instead of a next run. The scheduler has no next run for a wait job, and delivery also needs the target session idle.
 
 ## [0.5.1] - 2026-11-16
 

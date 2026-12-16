@@ -67,6 +67,8 @@ const foreignEntry = "other-report — 0 0 9 * * * · enabled · other session (
 const quit = "Quit";
 const back = "Back";
 
+const waitJob: CronJob = { ...job, id: "wait-1", name: "wait-c60d1", type: "wait", schedule: "wait" };
+
 describe("runJobsFlow", () => {
   it("offers selectable job actions and toggles the chosen job", async () => {
     const h = makeHarness([entry, "Disable job", undefined]);
@@ -210,6 +212,33 @@ describe("runJobsFlow", () => {
     expect(h.ui.select).toHaveBeenNthCalledWith(1, "Jobs", [
       "Add job",
       "daily-report — 0 0 9 * * * · next Jan 2 09:00 · last Jan 1 09:00 · enabled · session-only",
+      "Clean up disabled jobs (0)",
+      quit,
+    ]);
+  });
+
+  it("shows a wait job without a floor as plain wait", async () => {
+    const h = makeHarness([quit], [true], [waitJob], [], null);
+
+    await runJobsFlow(h.ctx, h.storage, h.scheduler, "session-a", vi.fn());
+
+    expect(h.ui.select).toHaveBeenNthCalledWith(1, "Jobs", [
+      "Add job",
+      "wait-c60d1 — wait · enabled · session-only",
+      "Clean up disabled jobs (0)",
+      quit,
+    ]);
+  });
+
+  it("shows a wait job's not-before floor in local time instead of a next run", async () => {
+    const notBefore = new Date(2026, 0, 2, 9, 0).toISOString();
+    const h = makeHarness([quit], [true], [{ ...waitJob, notBefore }], [], new Date(2026, 0, 2, 8, 0));
+
+    await runJobsFlow(h.ctx, h.storage, h.scheduler, "session-a", vi.fn());
+
+    expect(h.ui.select).toHaveBeenNthCalledWith(1, "Jobs", [
+      "Add job",
+      "wait-c60d1 — wait · not before Jan 2 09:00 · enabled · session-only",
       "Clean up disabled jobs (0)",
       quit,
     ]);

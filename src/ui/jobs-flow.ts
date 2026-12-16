@@ -119,13 +119,19 @@ export async function runJobsFlow(
   }
 }
 
-/** Selector label: name, schedule, next and last run when known, then state
- *  and scope. Times render in local time; a cron expression stays as written
- *  so the user recognizes what they scheduled. */
+/** Selector label: name, schedule, next run or not-before floor, last run,
+ *  state and scope. A wait job has no clock time, so it shows the floor from
+ *  which delivery can start; delivery also needs the target session idle.
+ *  Times render in local time; a cron expression stays as written so the user
+ *  recognizes what they scheduled. */
 function jobLabel(job: CronJob, isForeign: boolean, scheduler: CronScheduler): string {
   const parts = [displaySchedule(job)];
-  const next = scheduler.getNextRun(job.id);
-  if (next) parts.push(`next ${formatISOShort(next)}`);
+  if (job.type === "wait") {
+    if (job.notBefore) parts.push(`not before ${formatISOShort(job.notBefore)}`);
+  } else {
+    const next = scheduler.getNextRun(job.id);
+    if (next) parts.push(`next ${formatISOShort(next)}`);
+  }
   if (job.lastRun) parts.push(`last ${formatISOShort(job.lastRun)}`);
   const scope = isForeign ? "other session (read-only)" : job.session ? "session-only" : "shared";
   return `${job.name} — ${parts.join(" · ")} · ${job.enabled ? "enabled" : "disabled"} · ${scope}`;
